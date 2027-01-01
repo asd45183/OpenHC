@@ -103,4 +103,15 @@ class WifiRestorePolicyTest {
         assertEquals(defaults.authMillis, hotspot.authMillis)
         assertEquals(defaults.authChannelAcceptMillis, hotspot.authChannelAcceptMillis)
     }
+
+    @Test
+    fun directGroupGetsMoreTimeThanHotspot() {
+        val direct = WirelessNetworkPlan.timeouts(direct = true)
+        val hotspot = WirelessNetworkPlan.timeouts()
+        val defaults = WirelessTimeouts()
+        assertEquals(WirelessNetworkPlan.DIRECT_NETWORK_START_MILLIS, direct.networkStartMillis)
+        assertTrue(direct.networkStartMillis > hotspot.networkStartMillis)
+        assertEquals(defaults.phoneJoinMillis, direct.phoneJoinMillis)
+        assertEquals(defaults.authMillis, direct.authMillis)
+    }
 }

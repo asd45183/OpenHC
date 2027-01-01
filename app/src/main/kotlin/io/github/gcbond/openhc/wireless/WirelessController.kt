@@ -67,6 +67,7 @@ import io.github.gcbond.openhc.ui.currentDayNight
 import io.github.gcbond.openhc.wifi.CarHotspotAuto
 import io.github.gcbond.openhc.wifi.CarHotspotAutoPreferences
 import io.github.gcbond.openhc.wifi.ScanPause
+import io.github.gcbond.openhc.wifi.createSupplicantP2pGroupOwner
 import io.github.gcbond.openhc.wifi.hotspotOpenFailure
 import java.io.File
 import java.io.IOException
@@ -566,7 +567,7 @@ class WirelessController(
                 supportsUsb = true,
                 touchInput = true,
                 mediaKeyInput = MediaKeyPreferences(app).enabled,
-                timeouts = WirelessNetworkPlan.timeouts(),
+                timeouts = WirelessNetworkPlan.timeouts(direct = wirelessPrefs.usesWifiDirect),
                 audio = audio,
                 mic = mic,
                 // 暂停手机信息同步，升级时也不读取旧版保存的媒体和导航开关。
@@ -1030,7 +1031,15 @@ class WirelessController(
             },
             // 直连：不开热点、不动车机自己的 WiFi，所以也不排「恢复车机 WiFi」。
             startDirect = if (directGroup) {
-                { events -> WifiDirectGroupOwner(app, events) { Log.i(TAG, "[$id] 直连：$it") } }
+                { events ->
+                    val log: (String) -> Unit = { message -> Log.i(TAG, "[$id] 直连：$message") }
+                    if (app.getSystemService(Context.WIFI_P2P_SERVICE) == null) {
+                        // 框架里没有 wifip2p 服务（24款一代大狗华阳主机参考案例）：绕过 WifiP2pManager，直接驱动 wpa_supplicant 的 P2P 实例。
+                        createSupplicantP2pGroupOwner(app, events, log)
+                    } else {
+                        WifiDirectGroupOwner(app, events, log)
+                    }
+                }
             } else {
                 null
             },

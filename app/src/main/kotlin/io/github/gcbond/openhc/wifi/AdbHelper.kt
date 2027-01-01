@@ -1,8 +1,9 @@
 package io.github.gcbond.openhc.wifi
 
 /**
- * 经车机本机的网络 ADB、以 shell 身份跑本应用安装包里的小程序（[ScanSwitchMain]、[HotspotSwitchMain]）的公共部分：
- * 结果、命令行和输出格式、调度接口。只有两个可选功能用到（暂停车机 WiFi 扫描、自动打开车机热点），都默认关。
+ * 经车机本机的网络 ADB、以 shell 身份跑本应用安装包里的小程序（[ScanSwitchMain]、[HotspotSwitchMain]，
+ * 以及底层直连用的 wpa_supplicant P2P 小程序）的公共部分：结果、命令行和输出格式、调度接口。
+ * 前两个可选功能（暂停车机 WiFi 扫描、自动打开车机热点）默认关；底层直连只在框架没有 WiFi 直连服务时用。
  */
 enum class AdbSwitchResult {
     /** 改好了。 */
@@ -37,10 +38,17 @@ enum class AdbSwitchResult {
  * 一个小程序的命令行和输出：`CLASSPATH=<安装包> app_process /system/bin <入口类> <命令>`，输出里找 `头|结果|说明` 那一行；
  * 没有（小程序超时退出、起不来）或结果不认识时算 [AdbSwitchResult.FAILED]。
  */
-class AdbHelper(val mainClass: String, private val header: String, private val commands: Set<String>) {
+class AdbHelper(
+    val mainClass: String,
+    private val header: String,
+    private val commands: Set<String>,
+    /** 为真时经车机现有的 su 0 以 root 身份跑；底层直连要读 wpa_supplicant 的 P2P 控制口，必须是 root。 */
+    private val root: Boolean = false,
+) {
     fun line(apkPath: String, command: String): String {
         require(command in commands)
-        return "CLASSPATH=${quote(apkPath)} app_process /system/bin $mainClass $command"
+        val inner = "CLASSPATH=${quote(apkPath)} app_process /system/bin $mainClass $command"
+        return if (root) "su 0 sh -c ${quote(inner)}" else inner
     }
 
     fun parse(output: String): AdbSwitchResult {

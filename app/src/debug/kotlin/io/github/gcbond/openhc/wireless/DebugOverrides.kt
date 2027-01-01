@@ -10,6 +10,12 @@ import io.github.gcbond.openhc.platform.log.Log
  */
 internal object DebugOverrides {
     /**
+     * `adb shell setprop debug.openhc.audio_capture 1`：调试构建才写音频抓包，默认关。
+     * 抓包写在应用私有目录 `files/audio-capture/`，单次最多 8 MiB，目录只留最新 40 个文件。
+     */
+    val audioCapture: Boolean get() = property("debug.openhc.audio_capture") == "1"
+
+    /**
      * `adb shell setprop debug.openhc.rfcomm_sdp 1`：车机主动回连时，认证子通道不按手机给的通道号直连，
      * 改按 SDP 查（验证拿不到直连接口的车机上那条退路）。设回 0 或清空恢复。
      */

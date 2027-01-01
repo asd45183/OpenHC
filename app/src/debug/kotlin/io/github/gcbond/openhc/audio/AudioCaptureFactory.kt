@@ -5,6 +5,7 @@ import android.util.Log
 import io.github.gcbond.openhc.core.common.toHex
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioEvent
 import io.github.gcbond.openhc.core.dmsdp.audio.AudioStreamInfo
+import io.github.gcbond.openhc.wireless.DebugOverrides
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -18,10 +19,17 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
-/** 调试构建：音频抓包写到应用私有目录 `files/audio-capture/`。 */
+/**
+ * 调试构建：默认不写音频抓包。需要排查音频时，先 `adb shell setprop debug.openhc.audio_capture 1`，
+ * 才写到应用私有目录 `files/audio-capture/`；系统属性没设或设回 0 就不抓。
+ */
 internal object AudioCaptureFactory {
     fun create(context: Context, attemptId: Int): AudioCapture =
-        FileAudioCapture(File(context.filesDir, FileAudioCapture.DIR_NAME), attemptId)
+        if (DebugOverrides.audioCapture) {
+            FileAudioCapture(File(context.filesDir, FileAudioCapture.DIR_NAME), attemptId)
+        } else {
+            AudioCapture.None
+        }
 }
 
 /**

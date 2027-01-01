@@ -18,9 +18,16 @@ object WirelessNetworkPlan {
     /** 开热点的时限：间隔最多 3.5 秒 + 系统开热点（实测一两秒）+ 等网卡地址最多 3 秒，再留余量。 */
     const val HOTSPOT_NETWORK_START_MILLIS = 15_000L
 
+    /**
+     * 直连组的时限：框架没有 WiFi Direct 服务时，要经车机本机 ADB、以 root 驱动 wpa_supplicant 建组，
+     * 可能要等一次调试授权，还要依次试频点。比本地热点宽松，免得第一次还没试完就被会话判超时。
+     */
+    const val DIRECT_NETWORK_START_MILLIS = 30_000L
+
     /** 这个系统版本能不能开本地热点；不能就用不了无线连接。 */
     fun hotspotSupported(sdkInt: Int): Boolean = sdkInt >= HOTSPOT_MIN_SDK
 
     /** 各步时限：开热点的时限放宽到 [HOTSPOT_NETWORK_START_MILLIS]，其余用会话的默认值。 */
-    fun timeouts(): WirelessTimeouts = WirelessTimeouts(networkStartMillis = HOTSPOT_NETWORK_START_MILLIS)
+    fun timeouts(direct: Boolean = false): WirelessTimeouts =
+        WirelessTimeouts(networkStartMillis = if (direct) DIRECT_NETWORK_START_MILLIS else HOTSPOT_NETWORK_START_MILLIS)
 }
