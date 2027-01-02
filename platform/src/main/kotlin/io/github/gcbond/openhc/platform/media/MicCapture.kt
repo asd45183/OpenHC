@@ -10,8 +10,11 @@ import android.os.Process
 import java.io.Closeable
 
 /**
- * 车机麦克风采集：AudioRecord 单声道 16 位。音源优先 `VOICE_COMMUNICATION`（系统按通话处理，常自带回声消除），
+ * 车机麦克风采集：AudioRecord 16 位。音源优先 `VOICE_COMMUNICATION`（系统按通话处理，常自带回声消除），
  * 开不了退到 `MIC`；系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
+ *
+ * 先按单声道开；有的车机内置麦克风只声明立体声输入（audio policy 的 primary input 只有
+ * AUDIO_CHANNEL_IN_STEREO），这时按双声道采，混成手机要的单声道（[PcmDownmix]）。
  *
  * 每 20ms 经 [Sink] 交出一块 [Format] 格式的 PCM（16 位小端交错）。设备开不了要的采样率时，按 [CAPTURE_RATES]
  * 依次试，用能开的采、重采样到要的（[PcmResampler]）；要双声道时把单声道复制成两个声道。
@@ -53,11 +56,13 @@ class MicCapture(
         class Opened(
             val source: String,
             val captureRate: Int,
+            val captureChannels: Int,
             val bufferBytes: Int,
             val echoCanceler: Boolean?,
             val noiseSuppressor: Boolean?,
         ) : Event() {
-            override fun toString() = "麦克风开好：音源 $source，采 ${captureRate}Hz 单声道，缓冲 $bufferBytes 字节，" +
+            override fun toString() = "麦克风开好：音源 $source，采 ${captureRate}Hz " +
+                (if (captureChannels == 2) "双声道（混成单声道）" else "单声道") + "，缓冲 $bufferBytes 字节，" +
                 "回声消除 ${effect(echoCanceler)}，降噪 ${effect(noiseSuppressor)}"
         }
 
@@ -103,7 +108,13 @@ class MicCapture(
         fun onEvent(event: Event)
     }
 
-    private class Opened(val record: AudioRecord, val source: String, val rate: Int, val bufferBytes: Int)
+    private class Opened(
+        val record: AudioRecord,
+        val source: String,
+        val rate: Int,
+        val channels: Int,
+        val bufferBytes: Int,
+    )
 
     private val lock = Any()
 
@@ -141,8 +152,8 @@ class MicCapture(
             record = rec
             running = true
         }
-        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.bufferBytes, echoState, noiseState))
-        val worker = Thread({ loop(rec, opened.rate) }, "OpenHC-MicCapture")
+        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.channels, opened.bufferBytes, echoState, noiseState))
+        val worker = Thread({ loop(rec, opened.rate, opened.channels) }, "OpenHC-MicCapture")
         thread = worker
         worker.start()
         return true
@@ -173,26 +184,36 @@ class MicCapture(
     @SuppressLint("MissingPermission")
     private fun open(): Opened? {
         val failures = ArrayList<String>()
-        for ((source, sourceName) in SOURCES) {
-            for (rate in (listOf(format.sampleRate) + CAPTURE_RATES).distinct()) {
-                val minimum = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                if (minimum <= 0) {
-                    failures += "${rate}Hz 不支持"
-                    continue
+        // 单声道优先（和手机要的一致，也少占采集带宽）；全开不了再试立体声。
+        for (channelMask in CAPTURE_CHANNELS) {
+            val channels = if (channelMask == AudioFormat.CHANNEL_IN_STEREO) 2 else 1
+            val channelName = if (channels == 2) "双声道" else "单声道"
+            for ((source, sourceName) in SOURCES) {
+                for (rate in (listOf(format.sampleRate) + CAPTURE_RATES).distinct()) {
+                    val minimum = AudioRecord.getMinBufferSize(rate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+                    if (minimum <= 0) {
+                        failures += "$sourceName ${rate}Hz $channelName 不支持"
+                        continue
+                    }
+                    val bufferBytes = maxOf(
+                        minimum,
+                        rate / CHUNKS_PER_SECOND * BYTES_PER_SAMPLE * channels * BUFFER_CHUNKS,
+                    )
+                    val rec = try {
+                        AudioRecord(source, rate, channelMask, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
+                    } catch (e: IllegalArgumentException) {
+                        failures += "$sourceName ${rate}Hz $channelName：${e.message}"
+                        continue
+                    } catch (e: SecurityException) {
+                        listener.onEvent(Event.OpenFailed("没有录音权限"))
+                        return null
+                    }
+                    if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                        return Opened(rec, sourceName, rate, channels, bufferBytes)
+                    }
+                    rec.release()
+                    failures += "$sourceName ${rate}Hz $channelName 初始化失败"
                 }
-                val bufferBytes = maxOf(minimum, rate / CHUNKS_PER_SECOND * BYTES_PER_SAMPLE * BUFFER_CHUNKS)
-                val rec = try {
-                    AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufferBytes)
-                } catch (e: IllegalArgumentException) {
-                    failures += "$sourceName ${rate}Hz：${e.message}"
-                    continue
-                } catch (e: SecurityException) {
-                    listener.onEvent(Event.OpenFailed("没有录音权限"))
-                    return null
-                }
-                if (rec.state == AudioRecord.STATE_INITIALIZED) return Opened(rec, sourceName, rate, bufferBytes)
-                rec.release()
-                failures += "$sourceName ${rate}Hz 初始化失败"
             }
         }
         listener.onEvent(Event.OpenFailed(failures.joinToString("；")))
@@ -229,10 +250,11 @@ class MicCapture(
         rec.release()
     }
 
-    private fun loop(rec: AudioRecord, captureRate: Int) {
+    private fun loop(rec: AudioRecord, captureRate: Int, captureChannels: Int) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val inputFrames = captureRate / CHUNKS_PER_SECOND
-        val input = ShortArray(inputFrames)
+        val input = ShortArray(inputFrames * captureChannels)
+        val mono = ShortArray(inputFrames)
         val resampler = if (captureRate != format.sampleRate) PcmResampler(captureRate, format.sampleRate) else null
         val converted = ShortArray(resampler?.maxOutputFrames(inputFrames) ?: inputFrames)
         val chunkFrames = format.chunkFrames
@@ -249,7 +271,7 @@ class MicCapture(
         var windowPeak = 0
         var windowSilent = 0L
         while (running) {
-            val n = rec.read(input, 0, inputFrames)
+            val n = rec.read(input, 0, input.size)
             if (n < 0) {
                 readErrors++
                 if (readErrors <= MAX_READ_ERROR_EVENTS) listener.onEvent(Event.ReadFailed(n))
@@ -258,8 +280,11 @@ class MicCapture(
                 continue
             }
             if (n == 0) continue
-            val produced = resampler?.process(input, n, converted) ?: n
-            System.arraycopy(if (resampler != null) converted else input, 0, pending, pendingFrames, produced)
+            val frames = n / captureChannels
+            if (frames == 0) continue
+            PcmDownmix.toMono(input, frames, captureChannels, mono)
+            val produced = resampler?.process(mono, frames, converted) ?: frames
+            System.arraycopy(if (resampler != null) converted else mono, 0, pending, pendingFrames, produced)
             pendingFrames += produced
             while (pendingFrames >= chunkFrames) {
                 val chunkPeak = peakOf(pending, chunkFrames)
@@ -311,6 +336,12 @@ class MicCapture(
         private val SOURCES = listOf(
             MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMMUNICATION",
             MediaRecorder.AudioSource.MIC to "MIC",
+        )
+
+        /** 先单声道，开不了再试立体声。 */
+        private val CAPTURE_CHANNELS = listOf(
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.CHANNEL_IN_STEREO,
         )
 
         /** AudioRecord 缓冲至少放得下这么多块（20ms 一块）。 */
