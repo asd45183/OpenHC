@@ -11,7 +11,7 @@ import java.io.Closeable
 
 /**
  * 车机麦克风采集：AudioRecord 16 位。音源优先 `VOICE_COMMUNICATION`（系统按通话处理，常自带回声消除），
- * 开不了退到 `MIC`；系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
+ * 构造或开始录音失败就退到 `MIC`；系统有回声消除（AcousticEchoCanceler）、降噪（NoiseSuppressor）就打开。
  *
  * 先按单声道开；有的车机内置麦克风只声明立体声输入（audio policy 的 primary input 只有
  * AUDIO_CHANNEL_IN_STEREO），这时按双声道采，混成手机要的单声道（[PcmDownmix]）。
@@ -114,6 +114,8 @@ class MicCapture(
         val rate: Int,
         val channels: Int,
         val bufferBytes: Int,
+        val echoCanceler: Boolean?,
+        val noiseSuppressor: Boolean?,
     )
 
     private val lock = Any()
@@ -132,27 +134,13 @@ class MicCapture(
             check(!started) { "start 只能调用一次" }
             started = true
         }
-        val opened = open() ?: return false
+        val opened = openAndStart() ?: return false
         val rec = opened.record
-        val echoState = enableEchoCanceler(rec.audioSessionId)
-        val noiseState = enableNoiseSuppressor(rec.audioSessionId)
-        try {
-            rec.startRecording()
-        } catch (e: RuntimeException) {
-            releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音失败：${e.javaClass.simpleName}：${e.message}"))
-            return false
-        }
-        if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-            releaseAll(rec)
-            listener.onEvent(Event.OpenFailed("开始录音后状态不对（多半被别的应用占着）"))
-            return false
-        }
         synchronized(lock) {
             record = rec
             running = true
         }
-        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.channels, opened.bufferBytes, echoState, noiseState))
+        listener.onEvent(Event.Opened(opened.source, opened.rate, opened.channels, opened.bufferBytes, opened.echoCanceler, opened.noiseSuppressor))
         val worker = Thread({ loop(rec, opened.rate, opened.channels) }, "OpenHC-MicCapture")
         thread = worker
         worker.start()
@@ -182,7 +170,7 @@ class MicCapture(
 
     // 权限由调用方事先检查；没有权限时构造或开始录音会抛异常，下面按开不了处理。
     @SuppressLint("MissingPermission")
-    private fun open(): Opened? {
+    private fun openAndStart(): Opened? {
         val failures = ArrayList<String>()
         // 单声道优先（和手机要的一致，也少占采集带宽）；全开不了再试立体声。
         for (channelMask in CAPTURE_CHANNELS) {
@@ -208,11 +196,29 @@ class MicCapture(
                         listener.onEvent(Event.OpenFailed("没有录音权限"))
                         return null
                     }
-                    if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                        return Opened(rec, sourceName, rate, channels, bufferBytes)
+                    if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                        rec.release()
+                        failures += "$sourceName ${rate}Hz $channelName 初始化失败"
+                        continue
                     }
-                    rec.release()
-                    failures += "$sourceName ${rate}Hz $channelName 初始化失败"
+                    try {
+                        rec.startRecording()
+                    } catch (e: RuntimeException) {
+                        rec.release()
+                        failures += "$sourceName ${rate}Hz $channelName 开始录音失败：${e.javaClass.simpleName}：${e.message}"
+                        continue
+                    }
+                    // 有的车机（24款一代大狗华阳主机参考案例）VOICE_COMMUNICATION 能初始化，但开始录音时
+                    // 系统返回 INVALID_OPERATION，状态停在 STOPPED；要接着试 MIC，不能把它当成开好了。
+                    if (rec.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        rec.release()
+                        failures += "$sourceName ${rate}Hz $channelName 开始录音后状态不对"
+                        continue
+                    }
+                    // 开始录音后再开回声消除、降噪：先开音效再开始，个别车机的开始录音会失败。
+                    val echoState = enableEchoCanceler(rec.audioSessionId)
+                    val noiseState = enableNoiseSuppressor(rec.audioSessionId)
+                    return Opened(rec, sourceName, rate, channels, bufferBytes, echoState, noiseState)
                 }
             }
         }
